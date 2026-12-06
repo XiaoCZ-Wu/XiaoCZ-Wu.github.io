@@ -9,7 +9,7 @@
 </head>
 <body>
   <div id="app"></div>
-  <script>window.ADMIN_ENTRY = true; window.location.hash = '#/admin';</script>
+  <script>window.ADMIN_ENTRY = true; if (!location.hash) location.hash = '#/admin';</script>
   <script src="assets/data.js"></script>
   <script src="assets/app.js"></script>
 </body>

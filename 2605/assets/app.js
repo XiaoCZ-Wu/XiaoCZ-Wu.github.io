@@ -314,7 +314,7 @@
   }
 
   function shell(title, inner) {
-    const homeLink = title === '首页' ? '' : '<a class="home-link" data-back>←返回</a>'
+    const homeLink = title === '首页' ? '' : (window.ADMIN_ENTRY ? '<a class="home-link" href="/">←返回</a>' : '<a class="home-link" data-back>←返回</a>')
     return '<div class="app-layout"><main class="main"><div class="content">' + homeLink + inner + '</div></main></div>'
   }
 
