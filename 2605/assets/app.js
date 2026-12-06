@@ -6,7 +6,8 @@
     scores: 'sky2605_scores',
     checkin: 'sky2605_checkin',
     modules: 'sky2605_modules',
-    admin: 'sky2605_admin'
+    admin: 'sky2605_admin',
+    adminToken: 'sky2605_admin_token'
   }
   const API_KEYS = {
     sky2605_info: 'info',
@@ -14,8 +15,8 @@
     sky2605_checkin: 'checkin',
     sky2605_modules: 'modules'
   }
-  const CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()_+-=[]{}|;:,.<>?'
   let state = { info: [], scores: [], checkin: [], modules: {} }
+  let stateRevs = { info: 0, scores: 0, checkin: 0, modules: 0 }
   let writeQueue = Promise.resolve()
   let editState = null
   let selectedIds = []
@@ -60,13 +61,98 @@
     })
   }
 
+  function applyServerResult(name, result) {
+    if (!result) return
+    if (result.data !== undefined && Object.prototype.hasOwnProperty.call(state, name)) state[name] = result.data
+    if (result.rev !== undefined) stateRevs[name] = result.rev
+  }
+
+  function syncAfterError(message) {
+    toast(message)
+    loadState().then(render).catch((err) => console.error(err))
+  }
+
+  function authHeaders() {
+    const token = sessionStorage.getItem(K.adminToken) || ''
+    const headers = { 'Content-Type': 'application/json' }
+    if (token) headers.Authorization = 'Bearer ' + token
+    return headers
+  }
+
+  function postArrayOp(name, op, payload) {
+    return fetch('/api/data/' + name + '/' + op, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ rev: stateRevs[name], payload: payload })
+    }).then((res) => res.json().then((result) => ({ res, result }))).then(({ res, result }) => {
+      if (res.status === 409) {
+        applyServerResult(name, result)
+        throw new Error('数据已被其他人更新')
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      applyServerResult(name, result)
+      return result.data
+    })
+  }
+
+  function postPublicCheckin(record) {
+    return fetch('/api/checkin/public', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(record)
+    }).then((res) => res.json().then((result) => ({ res, result }))).then(({ res, result }) => {
+      if (!res.ok) throw new Error(result.error || 'HTTP ' + res.status)
+      applyServerResult('checkin', result)
+      return result.data
+    })
+  }
+
+  function postReplace(name, value) {
+    return fetch('/api/data/' + name + '/replace', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ rev: stateRevs[name], value: value })
+    }).then((res) => res.json().then((result) => ({ res, result }))).then(({ res, result }) => {
+      if (res.status === 409) {
+        applyServerResult(name, result)
+        throw new Error('数据已被其他人更新')
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      applyServerResult(name, result)
+      return result.data
+    })
+  }
+
+  function removeCheckins(ids) {
+    const next = (state.checkin || []).filter((c) => ids.indexOf(c.id) < 0)
+    state.checkin = next
+    return postArrayOp('checkin', 'remove', { ids: ids }).catch((err) => {
+      console.error(err)
+      syncAfterError('清除失败，已同步最新数据')
+    })
+  }
+
+  function commitArrayOps(name, previous, next, ops) {
+    state[name] = next
+    let queue = Promise.resolve()
+    ops.forEach((entry) => { queue = queue.then(() => postArrayOp(name, entry.op, entry.payload)) })
+    queue.catch((err) => {
+      console.error(err)
+      syncAfterError('保存失败，已同步最新数据')
+    })
+  }
+
+  function commitArray(name, previous, next, op, payload) {
+    commitArrayOps(name, previous, next, [{ op: op, payload: payload }])
+  }
+
   function save(key, value) {
     const name = API_KEYS[key]
     if (!name) return false
     state[name] = value
-    writeQueue = writeQueue.then(() => postJson(name, value)).catch((err) => {
+    writeQueue = writeQueue.then(() => postReplace(name, value)).catch((err) => {
       console.error(err)
-      toast('保存失败，请检查数据文件')
+      syncAfterError('保存失败，已同步最新数据')
     })
     return true
   }
@@ -82,6 +168,13 @@
       checkin: Array.isArray(data.checkin) ? data.checkin : [],
       modules: data.modules && typeof data.modules === 'object' && !Array.isArray(data.modules) ? data.modules : {}
     }
+    const revs = payload.revs || {}
+    stateRevs = {
+      info: Number(revs.info) || 1,
+      scores: Number(revs.scores) || 1,
+      checkin: Number(revs.checkin) || 1,
+      modules: Number(revs.modules) || 1
+    }
     await migrateLocalData(payload.seeded || {}, payload.isDefault || {})
   }
 
@@ -92,7 +185,7 @@
       const value = load(pair[0], null)
       if (value == null) continue
       state[pair[1]] = value
-      save(pair[0], value)
+      writeQueue = writeQueue.then(() => postReplace(pair[1], value)).catch((err) => console.error(err))
     }
     await writeQueue
   }
@@ -109,40 +202,28 @@
     return formatDate(ts) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes())
   }
 
-  function todayStr() {
-    const d = new Date()
-    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
-  }
-
-  function todayPassword() {
-    const dateStr = todayStr()
-    let h = 2166136261
-    for (let i = 0; i < dateStr.length; i++) {
-      h ^= dateStr.charCodeAt(i)
-      h = Math.imul(h, 16777619) >>> 0
-    }
-    let x = h || 1
-    let result = ''
-    for (let i = 0; i < 100; i++) {
-      x ^= x << 13; x >>>= 0
-      x ^= x >>> 17
-      x ^= x << 5; x >>>= 0
-      result += CHARSET[x % CHARSET.length]
-    }
-    return result
-  }
-
   function getRecords() { return state.info || [] }
 
   function getScores() { return state.scores || [] }
 
   function getCheckins() { return state.checkin || [] }
 
+  function getAllNames() {
+    const names = []
+    const add = (value) => {
+      const name = String(value == null ? '' : value).trim()
+      if (name && names.indexOf(name) < 0) names.push(name)
+    }
+    getRecords().forEach((r) => add(r.name))
+    getCheckins().forEach((c) => add(c.name))
+    return names
+  }
+
   function getModules() {
     const defaults = { query: true, checkin: true, queryTitle: '信息查询', checkinTitle: '视频打卡' }
     return Object.assign(defaults, state.modules || {})
   }
-  function isAdmin() { return sessionStorage.getItem(K.admin) === '1' }
+  function isAdmin() { return !!window.ADMIN_ENTRY || !!sessionStorage.getItem(K.adminToken) }
 
   function parseStudentId(relativePath) {
     const parts = String(relativePath || '').split('/')
@@ -241,13 +322,17 @@
     return '<div class="home-card" data-go="' + path + '"><strong>' + esc(title) + '</strong><b>›</b></div>'
   }
 
+  function homeLinkCard(href, title) {
+    return '<a class="home-card" href="' + href + '" style="text-decoration:none;color:inherit"><strong>' + esc(title) + '</strong><b>›</b></a>'
+  }
+
   function pageHome() {
     const m = getModules()
     return shell('首页',
       '<div class="home-grid tools-grid">' +
       (m.query ? homeCard('query', m.queryTitle || '信息查询') : '') +
       (m.checkin ? homeCard('checkin', m.checkinTitle || '视频打卡') : '') +
-      homeCard('admin/gate', '开发者入口') +
+      homeLinkCard('/admin', '开发者入口') +
       '</div>')
   }
 
@@ -290,11 +375,11 @@
 
   function pageCheckin() {
     const checked = getCheckins().map((c) => c.name)
-    const options = (DATA.names || []).map((name) =>
+    const options = getAllNames().map((name) =>
       '<option value="' + esc(name) + '"' + (checked.indexOf(name) >= 0 ? ' disabled' : '') + '>' + esc(name) + (checked.indexOf(name) >= 0 ? '（已完成）' : '') + '</option>'
     ).join('')
     return shell('视频打卡',
-      '<div class="checkin-layout"><div class="card video-panel"><div class="video-wrap"><video id="checkinVideo" src="' + encodeURI('videos/视频.mp4') + '" playsinline preload="metadata"></video>' +
+      '<div class="checkin-layout"><div class="card video-panel"><div class="video-wrap"><video id="checkinVideo" src="' + encodeURI('videos/视频.mp4') + '" controls playsinline preload="metadata"></video>' +
       '<button type="button" class="video-overlay" id="videoOverlay" aria-label="点击播放"><span class="video-overlay-icon" aria-hidden="true">▶</span><span class="video-overlay-text" id="videoOverlayText">点击播放</span></button></div>' +
       '<div class="progress-head"><span>观看进度</span><span id="progressLabel">0%</span></div>' +
       '<div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div><div class="progress-tip" id="progressTip">请完整观看至 95% 以上，进度条不可拖动</div></div>' +
@@ -375,13 +460,16 @@
       if (!name || !watched) return
       const records = getCheckins()
       if (records.some((c) => c.name === name)) { toast('该姓名已完成打卡'); return }
-      records.push({ id: 'c' + Date.now(), name, createdAt: Date.now() })
-      save(K.checkin, records)
-      toast('打卡成功')
       submit.disabled = true
       select.disabled = true
-      const option = Array.prototype.find.call(select.options, (o) => o.value === name)
-      if (option) option.textContent = name + '（已完成）'
+      postPublicCheckin({ name: name }).then(() => {
+        toast('打卡成功')
+        const option = Array.prototype.find.call(select.options, (o) => o.value === name)
+        if (option) option.textContent = name + '（已完成）'
+      }).catch((err) => {
+        console.error(err)
+        syncAfterError('打卡保存失败，已同步最新数据')
+      })
     }
   }
 
@@ -394,8 +482,16 @@
     $('#gateBtn').onclick = () => {
       const value = $('#gatePwd').value.trim()
       if (!value) { toast('请输入口令'); return }
-      if (value === todayPassword()) { sessionStorage.setItem(K.admin, '1'); replace('admin') }
-      else toast('口令错误')
+      fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: value })
+      }).then((res) => res.json().then((result) => ({ res, result }))).then(({ res, result }) => {
+        if (!res.ok) { toast(result.error || '口令错误'); return }
+        sessionStorage.setItem(K.adminToken, result.token)
+        sessionStorage.removeItem(K.admin)
+        replace('admin')
+      }).catch(() => toast('验证失败，请重试'))
     }
   }
 
@@ -422,16 +518,20 @@
   function uploadImagesGlobal() {
     pickImages((items) => {
       if (!items.length) return
-      const records = getRecords()
+      const previous = state.info || []
+      const next = previous.map((r) => Object.assign({}, r, { images: (r.images || []).slice() }))
+      const updates = []
       let count = 0
       items.forEach((item) => {
         const sid = parseStudentId(item.name)
-        const record = records.find((r) => r.studentId === sid)
+        const record = next.find((r) => r.studentId === sid)
         if (!record) return
         record.images = (record.images || []).concat(item.dataUrl)
+        updates.push({ op: 'update', payload: record })
         count++
       })
-      if (save(K.info, records)) toast('已上传 ' + count + ' 张')
+      if (updates.length) commitArrayOps('info', previous, next, updates)
+      if (count) toast('已上传 ' + count + ' 张')
       render()
     })
   }
@@ -492,22 +592,31 @@
     const sid = editState.studentId.trim().toUpperCase()
     if (!name || !/^[A-Z0-9_-]{4,32}$/.test(sid)) { toast('请填写正确的姓名和学号'); return }
 
-    const records = getRecords()
-    let record = editState.id ? records.find((r) => r.id === editState.id) : null
-    if (!record) {
-      record = { id: 'r' + Date.now(), createdAt: Date.now() }
-      records.push(record)
-    }
-    record.name = name
-    record.studentId = sid
-    record.images = editState.images
+    const previousInfo = state.info || []
+    const nextInfo = previousInfo.slice()
+    const infoIndex = editState.id ? nextInfo.findIndex((r) => r.id === editState.id) : -1
+    const record = infoIndex >= 0
+      ? Object.assign({}, nextInfo[infoIndex], { name: name, studentId: sid, images: editState.images })
+      : { id: 'r' + Date.now() + '-' + Math.random().toString(16).slice(2), name: name, studentId: sid, images: editState.images, createdAt: Date.now() }
+    if (infoIndex >= 0) nextInfo[infoIndex] = record
+    else nextInfo.push(record)
 
-    let scores = getScores().filter((s) => s.studentId !== editState.originalStudentId && s.studentId !== sid)
+    const previousScores = state.scores || []
+    const nextScores = previousScores.filter((s) => s.studentId !== editState.originalStudentId && s.studentId !== sid)
+    const scoreOps = []
+    const removedKeys = previousScores
+      .filter((s) => s.studentId === editState.originalStudentId || s.studentId === sid)
+      .map((s) => s.studentId + '|' + s.subject)
+    if (removedKeys.length) scoreOps.push({ op: 'remove', payload: { ids: removedKeys } })
     editState.scores.forEach((s) => {
-      if (s.subject.trim() && s.score.trim()) scores.push({ studentId: sid, subject: s.subject.trim(), score: s.score.trim(), updatedAt: Date.now() })
+      if (!s.subject.trim() || !s.score.trim()) return
+      const item = { studentId: sid, subject: s.subject.trim(), score: s.score.trim(), updatedAt: Date.now() }
+      nextScores.push(item)
+      scoreOps.push({ op: 'append', payload: item })
     })
-    save(K.scores, scores)
-    save(K.info, records)
+
+    commitArray('info', previousInfo, nextInfo, infoIndex >= 0 ? 'update' : 'append', record)
+    commitArrayOps('scores', previousScores, nextScores, scoreOps)
     editState = null
     mask.remove()
     toast('已保存')
@@ -526,9 +635,10 @@
     $('#batchClearBtn').onclick = () => {
       if (!selectedIds.length) { toast('请先选择记录'); return }
       if (!confirm('确定清除选中的 ' + selectedIds.length + ' 条记录的图片？清除后仅保留姓名和学号。')) return
-      const records = getRecords()
-      records.forEach((r) => { if (selectedIds.indexOf(r.id) >= 0) r.images = [] })
-      save(K.info, records)
+      const previous = state.info || []
+      const next = previous.map((r) => selectedIds.indexOf(r.id) >= 0 ? Object.assign({}, r, { images: [] }) : Object.assign({}, r))
+      const updates = next.filter((r) => selectedIds.indexOf(r.id) >= 0).map((r) => ({ op: 'update', payload: r }))
+      commitArrayOps('info', previous, next, updates)
       selectedIds = []
       toast('已清除')
       render()
@@ -549,10 +659,16 @@
         const id = btn.dataset.clearRecord
         const index = selectedIds.indexOf(id)
         if (index >= 0) selectedIds.splice(index, 1)
-        const records = getRecords()
-        const target = records.find((r) => r.id === id)
-        save(K.info, records.filter((r) => r.id !== id))
-        if (target) save(K.scores, getScores().filter((s) => s.studentId !== target.studentId))
+        const previousInfo = state.info || []
+        const target = previousInfo.find((r) => r.id === id)
+        const nextInfo = previousInfo.filter((r) => r.id !== id)
+        commitArray('info', previousInfo, nextInfo, 'remove', { ids: [id] })
+        if (target) {
+          const previousScores = state.scores || []
+          const nextScores = previousScores.filter((s) => s.studentId !== target.studentId)
+          const keys = previousScores.filter((s) => s.studentId === target.studentId).map((s) => s.studentId + '|' + s.subject)
+          if (keys.length) commitArray('scores', previousScores, nextScores, 'remove', { ids: keys })
+        }
         render()
       }
     })
@@ -589,16 +705,26 @@
     $('#importScores').onclick = () => {
       const rows = parseScoreText($('#scoreText').value)
       if (!rows.length) { toast('没有可导入的数据'); return }
-      const scores = getScores()
-      const map = new Map()
-      scores.forEach((s) => map.set(s.studentId + '|' + s.subject, s))
+      const previous = state.scores || []
+      const next = previous.slice()
+      const ops = []
       let added = 0, updated = 0
       rows.forEach((row) => {
         const key = row.studentId + '|' + row.subject
-        if (map.has(key)) { Object.assign(map.get(key), { score: row.score, updatedAt: Date.now() }); updated++ }
-        else { const s = { studentId: row.studentId, subject: row.subject, score: row.score, createdAt: Date.now(), updatedAt: Date.now() }; map.set(key, s); scores.push(s); added++ }
+        const index = next.findIndex((s) => s.studentId + '|' + s.subject === key)
+        if (index >= 0) {
+          const item = Object.assign({}, next[index], { score: row.score, updatedAt: Date.now() })
+          next[index] = item
+          ops.push({ op: 'update', payload: item })
+          updated++
+        } else {
+          const item = { studentId: row.studentId, subject: row.subject, score: row.score, createdAt: Date.now(), updatedAt: Date.now() }
+          next.push(item)
+          ops.push({ op: 'append', payload: item })
+          added++
+        }
       })
-      save(K.scores, scores)
+      commitArrayOps('scores', previous, next, ops)
       toast('新增 ' + added + ' 条，更新 ' + updated + ' 条')
       render()
     }
@@ -656,14 +782,19 @@
     const records = getCheckins()
     const editId = checkinEditState.id
     if (records.some((c) => c.name === name && c.id !== editId)) { toast('该姓名已有打卡记录'); return }
-    let record = editId ? records.find((c) => c.id === editId) : null
-    if (!record) {
-      record = { id: 'c' + Date.now(), createdAt: createdAt }
-      records.push(record)
-    }
-    record.name = name
-    record.createdAt = createdAt
-    save(K.checkin, records)
+    const previous = state.checkin || []
+    const next = previous.slice()
+    const index = editId ? next.findIndex((c) => c.id === editId) : -1
+    const record = index >= 0
+      ? Object.assign({}, next[index], { name: name, createdAt: createdAt })
+      : { id: 'c' + Date.now() + '-' + Math.random().toString(16).slice(2), name: name, createdAt: createdAt }
+    if (index >= 0) next[index] = record
+    else next.push(record)
+    state.checkin = next
+    postArrayOp('checkin', index >= 0 ? 'update' : 'append', index >= 0 ? record : [record]).catch((err) => {
+      console.error(err)
+      syncAfterError('保存失败，已同步最新数据')
+    })
     checkinEditState = null
     mask.remove()
     toast('已保存')
@@ -680,14 +811,13 @@
     $('#batchClearCheckinsBtn').onclick = () => {
       if (!selectedCheckinIds.length) { toast('请先选择记录'); return }
       if (!confirm('确定清除选中的 ' + selectedCheckinIds.length + ' 条打卡记录？')) return
-      save(K.checkin, getCheckins().filter((c) => selectedCheckinIds.indexOf(c.id) < 0))
+      removeCheckins(selectedCheckinIds.slice())
       selectedCheckinIds = []
       render()
     }
     $('#exportCheckins').onclick = () => {
       const checkedNames = getCheckins().map((c) => c.name)
-      const allNames = (DATA.names || []).slice()
-      checkedNames.forEach((name) => { if (allNames.indexOf(name) < 0) allNames.push(name) })
+      const allNames = getAllNames()
       const pendingNames = allNames.filter((name) => checkedNames.indexOf(name) < 0)
       if (!checkedNames.length && !pendingNames.length) { toast('暂无数据'); return }
       const text = '已打卡（' + checkedNames.length + '）：\n' + checkedNames.join('\n') +
@@ -710,7 +840,7 @@
         if (!confirm('确定清除这条打卡记录？')) return
         const id = btn.dataset.clearCheckin
         selectedCheckinIds = selectedCheckinIds.filter((item) => item !== id)
-        save(K.checkin, getCheckins().filter((c) => c.id !== id))
+        removeCheckins([id])
         render()
       }
     })
@@ -765,7 +895,7 @@
 
   function render() {
     const name = route()
-    if (name.indexOf('admin') === 0 && name !== 'admin/gate' && !isAdmin()) { replace('admin/gate'); return }
+    if (name.indexOf('admin') === 0 && name !== 'admin/gate' && !isAdmin()) { window.location.href = '/admin'; return }
     const pages = {
       home: pageHome,
       query: pageQuery,

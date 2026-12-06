@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>开发者验证</title>
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+  <div class="content">
+    <a class="home-link" href="/">←返回</a>
+    <div class="panel"><div class="panel-body query-bar"><label>口令<input id="gatePwd" type="password" placeholder="输入密码" /></label><button class="btn" id="gateBtn">验证</button></div></div>
+    <p class="muted" id="gateMsg" style="margin-top: 10px"></p>
+  </div>
+  <script>
+    const gateBtn = document.getElementById('gateBtn')
+    const gatePwd = document.getElementById('gatePwd')
+    const gateMsg = document.getElementById('gateMsg')
+    gateBtn.onclick = () => {
+      const password = gatePwd.value.trim()
+      if (!password) { gateMsg.textContent = '请输入口令'; return }
+      gateMsg.textContent = ''
+      gateBtn.disabled = true
+      fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: password })
+      }).then((res) => res.json().then((result) => ({ res, result }))).then(({ res, result }) => {
+        if (!res.ok) {
+          gateMsg.textContent = result.error || '口令错误'
+          gateBtn.disabled = false
+          return
+        }
+        window.location.href = '/admin'
+      }).catch(() => {
+        gateMsg.textContent = '验证失败，请重试'
+        gateBtn.disabled = false
+      })
+    }
+  </script>
+</body>
+</html>
