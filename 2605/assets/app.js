@@ -136,14 +136,15 @@
     state[name] = next
     let queue = Promise.resolve()
     ops.forEach((entry) => { queue = queue.then(() => postArrayOp(name, entry.op, entry.payload)) })
-    queue.catch((err) => {
+    return queue.then(() => true).catch((err) => {
       console.error(err)
       syncAfterError('保存失败，已同步最新数据')
+      return false
     })
   }
 
   function commitArray(name, previous, next, op, payload) {
-    commitArrayOps(name, previous, next, [{ op: op, payload: payload }])
+    return commitArrayOps(name, previous, next, [{ op: op, payload: payload }])
   }
 
   function save(key, value) {
@@ -615,12 +616,15 @@
       scoreOps.push({ op: 'append', payload: item })
     })
 
-    commitArray('info', previousInfo, nextInfo, infoIndex >= 0 ? 'update' : 'append', record)
-    commitArrayOps('scores', previousScores, nextScores, scoreOps)
-    editState = null
-    mask.remove()
-    toast('已保存')
-    render()
+    const infoTask = commitArray('info', previousInfo, nextInfo, infoIndex >= 0 ? 'update' : 'append', record)
+    const scoresTask = commitArrayOps('scores', previousScores, nextScores, scoreOps)
+    Promise.all([infoTask, scoresTask]).then((results) => {
+      if (results.some((ok) => !ok)) return
+      editState = null
+      mask.remove()
+      toast('已保存')
+      render()
+    })
   }
 
   function bindAdminInfo() {
